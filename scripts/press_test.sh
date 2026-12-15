@@ -45,6 +45,11 @@ docker exec "$REDIS_CTR" redis-cli DEL "seckill:order:$VOUCHER_ID" "seckill:pend
 # 清掉 pending Hash (会有零碎,用 SCAN 安全删)
 docker exec "$REDIS_CTR" redis-cli --scan --pattern "seckill:pending:$VOUCHER_ID:*" \
     | xargs -r -n100 docker exec "$REDIS_CTR" redis-cli DEL > /dev/null 2>&1 || true
+# 种子数据的时间窗是固定日期，打开为 [now-1h, now+1d]（UTC），DB 与 Redis meta 同步
+NOW_S=$(date -u +%s)
+BEGIN_S=$((NOW_S - 3600)); END_S=$((NOW_S + 86400))
+docker exec "$REDIS_CTR" redis-cli HSET "seckill:meta:$VOUCHER_ID" beginTs "$((BEGIN_S * 1000))" endTs "$((END_S * 1000))" > /dev/null
+mysql_exec "UPDATE tb_seckill_voucher SET begin_time=FROM_UNIXTIME($BEGIN_S), end_time=FROM_UNIXTIME($END_S) WHERE voucher_id=$VOUCHER_ID;"
 mysql_exec "UPDATE tb_seckill_voucher SET stock=$STOCK WHERE voucher_id=$VOUCHER_ID;
             DELETE FROM tb_voucher_order WHERE voucher_id=$VOUCHER_ID;
             DELETE FROM tb_order_failed WHERE voucher_id=$VOUCHER_ID;"

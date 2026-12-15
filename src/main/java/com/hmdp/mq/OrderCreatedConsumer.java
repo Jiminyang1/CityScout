@@ -28,7 +28,9 @@ public class OrderCreatedConsumer {
     @KafkaListener(
             topics = "${app.kafka.topic.order-created:order.created}",
             groupId = "${spring.kafka.consumer.group-id}",
-            containerFactory = "kafkaListenerContainerFactory")
+            containerFactory = "kafkaListenerContainerFactory",
+            // 测试开关：置 false 可模拟消费者停摆/积压（smoke_test.sh 场景 D），生产保持默认 true
+            autoStartup = "${app.kafka.consumer.auto-startup:true}")
     public void onOrderCreated(
             @Payload String payload,
             @Header(KafkaHeaders.RECEIVED_KEY) String key,

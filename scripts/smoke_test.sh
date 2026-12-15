@@ -9,9 +9,13 @@
 #   A. happy path        - 下单 → 落库 → 查询
 #   B. Kafka 短暂不可用   - 停 Kafka → 下单 → 启 Kafka → 等 reconciler 重投
 #   C. Consumer 持续失败  - 通过 DB 触发约束冲突让消息进 DLT → 查 tb_order_failed
+#   D. 消费者停摆/积压    - 关掉订单消费者 → reconciler 按指数退避重投（不是每轮都投）
+#                          → 恢复消费者 → 只落库一次，重复消息幂等跳过（会重建 backend 容器两次）
+#
+# 每次运行前会把 VOUCHER_ID 的秒杀时间窗改为 [now-1h, now+1d]，DB 和 Redis meta 同步改。
 #
 # 用法:
-#   ./scripts/smoke_test.sh [A|B|C|all]
+#   ./scripts/smoke_test.sh [A|B|C|D|all]
 #
 set -euo pipefail
 
@@ -22,6 +26,9 @@ KAFKA_CTR="${KAFKA_CTR:-hm-dianping-kafka}"
 MYSQL_PWD="${MYSQL_PWD:-123456}"
 
 VOUCHER_ID="${VOUCHER_ID:-1}"
+B_KAFKA_DOWN_S="${B_KAFKA_DOWN_S:-40}"
+B_KAFKA_STOPPED=0
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 # 颜色
 GREEN='\033[0;32m'
@@ -126,6 +133,56 @@ wait_order_status() {
     return 1
 }
 
+# 种子数据的秒杀时间窗是固定日期，过期后所有下单都会返回"秒杀已结束"。
+# 时间统一用 UTC（MySQL 容器和 JVM 都是 UTC），Redis meta 是毫秒时间戳。
+ensure_voucher_open() {
+    local now_s begin_s end_s
+    now_s=$(date -u +%s)
+    begin_s=$((now_s - 3600))
+    end_s=$((now_s + 86400))
+    mysql_exec "UPDATE tb_seckill_voucher
+                SET begin_time=FROM_UNIXTIME($begin_s), end_time=FROM_UNIXTIME($end_s)
+                WHERE voucher_id=$VOUCHER_ID"
+    redis_exec HSET "seckill:meta:$VOUCHER_ID" beginTs "$((begin_s * 1000))" endTs "$((end_s * 1000))" >/dev/null
+    log "秒杀时间窗已打开 (voucher=$VOUCHER_ID)"
+
+    # press_test.sh 会把库存打到 0；DB 和 Redis 同时补同样的量，账本保持一致
+    local redis_stock
+    redis_stock=$(redis_get_int "seckill:stock:$VOUCHER_ID")
+    if [ -n "$redis_stock" ] && [ "$redis_stock" -lt 10 ]; then
+        redis_exec INCRBY "seckill:stock:$VOUCHER_ID" 50 >/dev/null
+        mysql_exec "UPDATE tb_seckill_voucher SET stock = stock + 50 WHERE voucher_id=$VOUCHER_ID"
+        log "库存不足 10，DB 与 Redis 各补 50"
+    fi
+}
+
+# 不能用 `docker logs | grep -q`：grep 提前退出会让 docker logs 收到 SIGPIPE，在 pipefail 下整条管道算失败
+backend_log_count() {
+    docker logs hm-dianping-backend 2>&1 | grep -c -- "$1" || true
+}
+
+backend_log_has() {
+    [ "$(backend_log_count "$1")" -gt 0 ]
+}
+
+kafka_total_offset() {
+    docker exec "$KAFKA_CTR" /opt/kafka/bin/kafka-get-offsets.sh \
+        --bootstrap-server localhost:9092 --topic order.created 2>/dev/null \
+        | awk -F: '{s += $3} END {print s + 0}'
+}
+
+# 重建 backend 容器；传入 override compose 文件则叠加它的配置
+recreate_backend() {
+    local override="${1:-}"
+    if [ -n "$override" ]; then
+        (cd "$REPO_DIR" && docker compose -f docker-compose.yml -f "$override" up -d --no-deps --force-recreate backend) >/dev/null 2>&1
+    else
+        (cd "$REPO_DIR" && docker compose up -d --no-deps --force-recreate backend) >/dev/null 2>&1
+    fi
+    sleep 3
+    wait_backend_ready
+}
+
 dump_state() {
     local label="$1"
     echo "--- 状态快照: $label ---"
@@ -191,7 +248,8 @@ scenario_B() {
     token=$(login_as "$phone")
 
     log "停 Kafka..."
-    docker compose stop kafka >/dev/null 2>&1
+    B_KAFKA_STOPPED=1
+    (cd "$REPO_DIR" && docker compose stop kafka) >/dev/null 2>&1
     sleep 3
 
     log "Kafka 停的状态下下单 (Lua 应该通过、Kafka send 会失败)..."
@@ -215,8 +273,19 @@ scenario_B() {
     fi
     ok "Redis pending Hash 存在 (userId=$pending_user)"
 
+    # producer 自己会缓冲并重试到 delivery.timeout.ms（30s）。Kafka 在这之前恢复的话，原消息会被
+    # producer 送达，reconciler 根本不会出手——所以要停够久，让原消息真正发送失败。
+    log "保持 Kafka 停机 ${B_KAFKA_DOWN_S}s，超过 producer delivery.timeout.ms..."
+    sleep "$B_KAFKA_DOWN_S"
+    if backend_log_has "Kafka 投递失败, orderId=$order_id"; then
+        ok "原消息已确认发送失败，只能靠 reconciler 兜底"
+    else
+        fail "没有看到 orderId=$order_id 的发送失败日志，场景 B 无法验证 reconciler"
+    fi
+
     log "启 Kafka..."
-    docker compose start kafka >/dev/null 2>&1
+    (cd "$REPO_DIR" && docker compose start kafka) >/dev/null 2>&1
+    B_KAFKA_STOPPED=0
     log "等 Kafka 健康..."
     for i in {1..40}; do
         if docker exec "$KAFKA_CTR" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1; then
@@ -228,6 +297,8 @@ scenario_B() {
 
     log "等 reconciler 重投 (默认 60s 一轮 + 90s 阈值 = 最多 150s)..."
     if wait_order_status "$token" "$order_id" "1" 180; then
+        backend_log_has "reconciler 已提交重投请求, orderId=$order_id" \
+            || fail "订单落库了，但没有 reconciler 重投日志，落库路径不是预期的"
         ok "场景 B 通过 - reconciler 重投成功落库"
     else
         dump_state "B 失败"
@@ -304,6 +375,165 @@ scenario_C() {
     ok "场景 C 通过"
 }
 
+# --- 场景 D: 消费者停摆 → reconciler 退避重投 -----------------------------------
+# 思路:
+#   用 override 配置重建 backend：订单消费者不启动，reconciler 调快（3s 一轮、5s 阈值、
+#   退避 8s 起翻倍封顶 20s）。下单后消息留在 Kafka 里没人消费，观察 seckill:republish:{orderId}：
+#   修复前每 3s 一轮都会重投；修复后间隔应为 8s、16s、20s、20s...
+#   然后恢复默认配置，消费者把原消息和所有重投一起消费：只落库一次，其余幂等跳过。
+
+D_SCAN_MS="${D_SCAN_MS:-3000}"
+D_AGE_S="${D_AGE_S:-5}"
+D_BACKOFF_INIT_S="${D_BACKOFF_INIT_S:-8}"
+D_BACKOFF_MAX_S="${D_BACKOFF_MAX_S:-20}"
+D_OBSERVE_S="${D_OBSERVE_S:-70}"
+D_OVERRIDE_ACTIVE=0
+
+# 场景中途失败退出时，把场景 B 停掉的 Kafka、场景 D 改过配置的 backend 恢复原样
+restore_on_exit() {
+    if [ "$B_KAFKA_STOPPED" = "1" ]; then
+        warn "重新启动 Kafka..."
+        B_KAFKA_STOPPED=0
+        (cd "$REPO_DIR" && docker compose start kafka) >/dev/null 2>&1 || true
+    fi
+    if [ "$D_OVERRIDE_ACTIVE" = "1" ]; then
+        warn "恢复 backend 默认配置..."
+        D_OVERRIDE_ACTIVE=0
+        recreate_backend
+    fi
+}
+
+scenario_D() {
+    log "=== 场景 D: 消费者停摆 → reconciler 退避重投 ==="
+    local tmpdir override
+    tmpdir=$(mktemp -d)
+    override="$tmpdir/scenario-d.override.yml"
+    cat > "$override" <<YAML
+services:
+  backend:
+    environment:
+      - APP_KAFKA_CONSUMER_AUTO_STARTUP=false
+      - APP_RECONCILER_FIXED_DELAY_MS=$D_SCAN_MS
+      - APP_RECONCILER_AGE_THRESHOLD_SECONDS=$D_AGE_S
+      - APP_RECONCILER_REPUBLISH_BACKOFF_INITIAL_SECONDS=$D_BACKOFF_INIT_S
+      - APP_RECONCILER_REPUBLISH_BACKOFF_MAX_SECONDS=$D_BACKOFF_MAX_S
+YAML
+
+    log "用 override 配置重建 backend（订单消费者关闭，reconciler 调快）..."
+    D_OVERRIDE_ACTIVE=1
+    recreate_backend "$override"
+
+    local pending_before
+    pending_before=$(redis_exec ZCARD "seckill:pending:index")
+    if [ "$pending_before" != "0" ]; then
+        warn "pending index 非空 ($pending_before 条)，Kafka offset 对账可能偏大"
+    fi
+
+    local phone token order_id user_id
+    phone=$(gen_phone)
+    token=$(login_as "$phone")
+    user_id=$(mysql_exec "SELECT id FROM tb_user WHERE phone='$phone'")
+
+    local redis_stock_before db_stock_before offset_before
+    redis_stock_before=$(redis_get_int "seckill:stock:$VOUCHER_ID")
+    db_stock_before=$(mysql_exec "SELECT stock FROM tb_seckill_voucher WHERE voucher_id=$VOUCHER_ID")
+    offset_before=$(kafka_total_offset)
+
+    order_id=$(seckill "$token" "$VOUCHER_ID")
+    local start
+    start=$(date +%s)
+    log "orderId=$order_id，观察 ${D_OBSERVE_S}s（修复前每 $((D_SCAN_MS / 1000))s 重投一次）..."
+
+    local last=0 cur now
+    local times=()
+    while [ $(( $(date +%s) - start )) -lt "$D_OBSERVE_S" ]; do
+        cur=$(redis_get_int "seckill:republish:$order_id")
+        cur=${cur:-0}
+        if [ "$cur" != "$last" ]; then
+            now=$(( $(date +%s) - start ))
+            log "  t=+${now}s 第 ${cur} 次重投"
+            times+=("$now")
+            last=$cur
+        fi
+        sleep 1
+    done
+
+    local db_rows
+    db_rows=$(mysql_exec "SELECT COUNT(*) FROM tb_voucher_order WHERE id=$order_id")
+    [ "$db_rows" = "0" ] || fail "消费者已关闭，订单却已落库 (rows=$db_rows)"
+
+    local count="$last"
+    if [ "$count" -lt 3 ] || [ "$count" -gt 6 ]; then
+        dump_state "D 重投次数异常"
+        fail "${D_OBSERVE_S}s 内重投 $count 次，预期 3~6 次（不退避会是 ~$((D_OBSERVE_S * 1000 / D_SCAN_MS)) 次）"
+    fi
+    ok "${D_OBSERVE_S}s 内重投 $count 次"
+
+    # 第 k+1 次与第 k 次重投的间隔应 ≈ min(init * 2^(k-1), max)；允许 -2s / +(1 轮扫描 + 2s) 的采样误差
+    local k expected gap slack=$((D_SCAN_MS / 1000 + 2))
+    for ((k = 1; k < ${#times[@]}; k++)); do
+        expected=$((D_BACKOFF_INIT_S << (k - 1)))
+        [ "$expected" -gt "$D_BACKOFF_MAX_S" ] && expected=$D_BACKOFF_MAX_S
+        gap=$((times[k] - times[k - 1]))
+        if [ "$gap" -lt $((expected - 2)) ] || [ "$gap" -gt $((expected + slack)) ]; then
+            fail "第 $((k + 1)) 次重投间隔 ${gap}s，预期约 ${expected}s"
+        fi
+        ok "第 $((k + 1)) 次重投间隔 ${gap}s（预期约 ${expected}s）"
+    done
+
+    local offset_after delta
+    offset_after=$(kafka_total_offset)
+    delta=$((offset_after - offset_before))
+    if [ "$delta" != "$((count + 1))" ]; then
+        warn "order.created 新增 $delta 条消息，预期 $((count + 1)) 条（原消息 + $count 次重投）"
+    else
+        ok "order.created 新增 $delta 条消息 = 原消息 + $count 次重投"
+    fi
+
+    log "恢复默认配置，消费者开始消费积压..."
+    D_OVERRIDE_ACTIVE=0
+    recreate_backend
+    rm -rf "$tmpdir"
+
+    if ! wait_order_status "$token" "$order_id" "1" 60; then
+        dump_state "D 恢复后未落库"
+        fail "恢复消费者 60s 后订单仍未落库"
+    fi
+    ok "恢复消费者后订单落库 (status=1)"
+
+    db_rows=$(mysql_exec "SELECT COUNT(*) FROM tb_voucher_order WHERE id=$order_id")
+    [ "$db_rows" = "1" ] || fail "订单行数 $db_rows，预期 1"
+
+    # 重复消息可能还在消费，给一点时间
+    local dup=0
+    for _ in $(seq 1 15); do
+        dup=$(backend_log_count "订单已存在，幂等跳过, orderId=$order_id")
+        [ "$dup" -ge "$count" ] && break
+        sleep 1
+    done
+    if [ "$dup" = "$count" ]; then
+        ok "$count 条重复消息全部幂等跳过"
+    else
+        fail "幂等跳过 $dup 条，预期 $count 条"
+    fi
+
+    local redis_stock_after db_stock_after
+    redis_stock_after=$(redis_get_int "seckill:stock:$VOUCHER_ID")
+    db_stock_after=$(mysql_exec "SELECT stock FROM tb_seckill_voucher WHERE voucher_id=$VOUCHER_ID")
+    [ "$redis_stock_after" = "$((redis_stock_before - 1))" ] \
+        || fail "Redis stock $redis_stock_before → $redis_stock_after，预期只减 1"
+    [ "$db_stock_after" = "$((db_stock_before - 1))" ] \
+        || fail "DB stock $db_stock_before → $db_stock_after，预期只减 1"
+    ok "Redis / DB 库存都只扣了 1"
+
+    [ "$(redis_exec EXISTS "seckill:pending:$VOUCHER_ID:$order_id")" = "0" ] || fail "pending Hash 未清理"
+    [ -z "$(redis_exec ZSCORE "seckill:pending:index" "$VOUCHER_ID:$order_id:$user_id")" ] \
+        || fail "pending index member 未清理"
+    ok "pending Hash 与 index 已清理"
+
+    ok "场景 D 通过"
+}
+
 # --- 入口 ---------------------------------------------------------------------
 
 main() {
@@ -314,21 +544,26 @@ main() {
     docker ps --format '{{.Names}}' | grep -q "$REDIS_CTR" || fail "Redis 容器未启动"
     docker ps --format '{{.Names}}' | grep -q "$KAFKA_CTR" || fail "Kafka 容器未启动"
 
+    trap restore_on_exit EXIT
     wait_backend_ready
+    ensure_voucher_open
     dump_state "初始"
 
     case "$target" in
         A) scenario_A ;;
         B) scenario_B ;;
         C) scenario_C ;;
+        D) scenario_D ;;
         all)
             scenario_A
             echo
             scenario_B
             echo
             scenario_C
+            echo
+            scenario_D
             ;;
-        *) fail "未知场景: $target (可选: A B C all)" ;;
+        *) fail "未知场景: $target (可选: A B C D all)" ;;
     esac
 
     dump_state "结束"

@@ -117,10 +117,12 @@ JVM 默认时区在 `HmDianPingApplication.main()` 强制设为 UTC，与 MySQL 
 - `HmDianPingApplicationTests` 中的两个手动集成辅助方法需要本地 MySQL 和 Redis，默认跳过
 - 前端：`cd frontend && npm run lint && npm run build`
 - Docker/gateway：`docker compose config`，`docker compose up -d --build mysql redis kafka backend gateway`
-- 端到端冒烟：`scripts/smoke_test.sh A|B|C|all`
+- 端到端冒烟：`scripts/smoke_test.sh A|B|C|D|all`（全量约 3.5 分钟；每次先把券的时间窗打开为 [now-1h, now+1d]，库存不足 10 时 DB/Redis 各补 50）
   - A: happy path
-  - B: Kafka 短暂不可用 → reconciler 重投（~3 分钟）
+  - B: Kafka 停机超过 producer `delivery.timeout.ms`(30s) → 原消息确认发送失败 → reconciler 重投（~2 分钟）。停机太短的话 producer 自己会补发，测不到 reconciler
   - C: DB stock 漂移触发 consumer 失败 → DLT 释放
+  - D: 用 override 配置重建 backend，`app.kafka.consumer.auto-startup=false` 关掉订单消费者、reconciler 调快 → 断言重投间隔按 8s/16s/20s 退避、Kafka 新增消息数 = 1 + 重投次数 → 恢复消费者后只落库一次、重复消息全部幂等跳过（~1.5 分钟，脚本异常退出时 trap 会恢复 backend 和 Kafka）
+- 并发压测：`scripts/press_test.sh [STOCK] [USER_COUNT]`（默认 100/200），对账无超卖、无一人多单、Redis/DB 一致；跑完券库存为 0
 
 跑测试需要：JDK 17 + Node.js 20+ + Docker Compose v2。当前解析的 Spring Kafka 为 3.3.15，Lombok 为 1.18.46。
 
