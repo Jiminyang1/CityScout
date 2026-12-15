@@ -122,7 +122,11 @@ JVM 默认时区在 `HmDianPingApplication.main()` 强制设为 UTC，与 MySQL 
   - B: Kafka 停机超过 producer `delivery.timeout.ms`(30s) → 原消息确认发送失败 → reconciler 重投（~2 分钟）。停机太短的话 producer 自己会补发，测不到 reconciler
   - C: DB stock 漂移触发 consumer 失败 → DLT 释放
   - D: 用 override 配置重建 backend，`app.kafka.consumer.auto-startup=false` 关掉订单消费者、reconciler 调快 → 断言重投间隔按 8s/16s/20s 退避、Kafka 新增消息数 = 1 + 重投次数 → 恢复消费者后只落库一次、重复消息全部幂等跳过（~1.5 分钟，脚本异常退出时 trap 会恢复 backend 和 Kafka）
-- 并发压测：`scripts/press_test.sh [STOCK] [USER_COUNT]`（默认 100/200），对账无超卖、无一人多单、Redis/DB 一致；跑完券库存为 0
+- 并发压测：`scripts/press_test.sh [STOCK] [USER_COUNT]`（默认 100/200，约 10 秒）。并发能力的验证在这里，冒烟测试只管故障恢复
+  - 抢购阶段：每个用户同时发 `BURST`（默认 5）个请求，断言成功数 = 中签用户数 = STOCK、单用户最多成功 1 次、"已下单"拒绝 = STOCK×(BURST-1)、"库存不足"拒绝 = 未中签用户×BURST，DB/Redis 归零且一致
+  - 竞争阶段：对 `RACE_ORDERS`（默认 30）个未支付订单同时发 `RACE_EACH`（默认 3）个支付 + 同样多个取消，断言每单恰好一个请求成功，被取消的订单回补 DB/Redis 库存、释放一人一单名额，再全量对账
+  - 实测 `BURST=10 RACE_ORDERS=100 RACE_EACH=5 ./scripts/press_test.sh 200 500`（5000 请求）全部通过；吞吐受 curl 逐个起进程限制，不代表后端容量
+  - 跑完会清空该券订单数据，券库存剩下被取消的数量
 
 跑测试需要：JDK 17 + Node.js 20+ + Docker Compose v2。当前解析的 Spring Kafka 为 3.3.15，Lombok 为 1.18.46。
 
