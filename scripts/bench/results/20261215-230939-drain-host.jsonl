@@ -1,0 +1,1 @@
+{"label": "drain", "where": "host", "orders": 100000, "seconds": 67.0, "avg_orders_per_s": 1493.1, "peak_1s_orders_per_s": 1982.8}

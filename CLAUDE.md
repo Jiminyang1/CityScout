@@ -127,6 +127,7 @@ JVM 默认时区在 `HmDianPingApplication.main()` 强制设为 UTC，与 MySQL 
   - 竞争阶段：对 `RACE_ORDERS`（默认 30）个未支付订单同时发 `RACE_EACH`（默认 3）个支付 + 同样多个取消，断言每单恰好一个请求成功，被取消的订单回补 DB/Redis 库存、释放一人一单名额，再全量对账
   - 实测 `BURST=10 RACE_ORDERS=100 RACE_EACH=5 ./scripts/press_test.sh 200 500`（5000 请求）全部通过；吞吐受 curl 逐个起进程限制，不代表后端容量
   - 跑完会清空该券订单数据，券库存剩下被取消的数量
+- 基准测试：`scripts/bench/run_bench.sh admit|reject|drain`，固定到达率压测客户端 `SeckillBench.java`（只依赖 JDK 17），方法、结果和无效数据说明见 `scripts/bench/README.md`，原始结果在 `scripts/bench/results/`。2026-12-15 笔记本实测：准入零错误 4000 单/秒（p50 约 2 ms），售罄拒绝零错误 8000/秒，落库约 1500 单/秒；p99 抖动主要来自 Redis RDB/AOF fork
 
 跑测试需要：JDK 17 + Node.js 20+ + Docker Compose v2。当前解析的 Spring Kafka 为 3.3.15，Lombok 为 1.18.46。
 
