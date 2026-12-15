@@ -74,6 +74,9 @@ app:
     fixed-delay-ms: 60000
     age-threshold-seconds: 90
     batch-size: 200
+    # 重投后按次数指数退避再检查：60s, 120s, 240s ... 封顶 600s，避免消费积压时每轮重复重投
+    republish-backoff-initial-seconds: 60
+    republish-backoff-max-seconds: 600
     release-retry-fixed-delay-ms: 60000
     release-retry-batch-size: 100
 

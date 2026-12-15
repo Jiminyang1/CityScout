@@ -10,13 +10,16 @@ import com.hmdp.utils.RedisConstants;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import jakarta.annotation.Resource;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 秒杀链路兜底对账服务。
@@ -25,6 +28,12 @@ import java.util.Set;
  *
  * index member 格式为 {voucherId}:{orderId}:{userId}（兼容旧格式 {voucherId}:{orderId}）。
  * pending Hash 丢失（TTL 过期或 Redis 丢数据）时，靠 member 里的 userId 仍可重投或释放名额。
+ *
+ * index score 初始为 Lua 写入的 createTs，含义是"从这个时刻起算观察期"：score + 阈值 <= now 才会被扫到。
+ * 重投或遇到 DLT fence 后把 score 往后推（只改已存在的 member），避免两个问题：
+ *   1. 消费积压超过阈值时，同一批订单每轮都被重投一次，重复消息反过来加重积压；
+ *   2. 一直无法推进的 member 永远占着"最老的 batchSize 条"，让后面的 pending 饿死。
+ * 重投间隔按次数指数退避：initial, 2*initial, 4*initial ... 封顶 max。
  */
 @Slf4j
 @Service
@@ -60,6 +69,18 @@ public class OrderReconcilerService {
     @Value("${app.reconciler.release-retry-batch-size:100}")
     private int releaseRetryBatchSize;
 
+    /** 第一次重投后至少等这么久才会再次检查；之后每次翻倍。 */
+    @Value("${app.reconciler.republish-backoff-initial-seconds:60}")
+    private long republishBackoffInitialSeconds = 60L;
+
+    @Value("${app.reconciler.republish-backoff-max-seconds:600}")
+    private long republishBackoffMaxSeconds = 600L;
+
+    /** 只更新已存在的 member：消费者可能已经落库并把它删掉，此时不能把它加回来。 */
+    private static final DefaultRedisScript<Long> DEFER_INDEX_SCRIPT = new DefaultRedisScript<>(
+            "return redis.call('zadd', KEYS[1], 'XX', ARGV[1], ARGV[2])",
+            Long.class);
+
     @Scheduled(fixedDelayString = "${app.reconciler.fixed-delay-ms:60000}")
     public void reconcile() {
         long now = System.currentTimeMillis();
@@ -86,7 +107,7 @@ public class OrderReconcilerService {
             }
 
             try {
-                ReconcileOutcome outcome = handleOne(ref);
+                ReconcileOutcome outcome = handleOne(ref, now);
                 switch (outcome) {
                     case CLEANUP:    cleanup++;   break;
                     case RELEASE:    release++;   break;
@@ -112,7 +133,7 @@ public class OrderReconcilerService {
         }
     }
 
-    private ReconcileOutcome handleOne(PendingRef ref) {
+    private ReconcileOutcome handleOne(PendingRef ref, long now) {
         Long voucherId = ref.voucherId;
         Long orderId = ref.orderId;
 
@@ -131,6 +152,8 @@ public class OrderReconcilerService {
         // 分支三：DLT consumer 已经拿到死信但 failed 事务尚未提交，避免把失败订单重投复活
         if (isDltFenced(orderId)) {
             log.info("pending 已进入 DLT 处理窗口，跳过重投, voucherId={}, orderId={}", voucherId, orderId);
+            // 推到队尾，DLT 处理完会自己清掉 index；处理卡住时也不挡住后面的 pending
+            deferIndex(ref.member, now + republishBackoffInitialSeconds * 1000L);
             return ReconcileOutcome.FENCED;
         }
 
@@ -180,8 +203,9 @@ public class OrderReconcilerService {
                             orderId, voucherId, uid);
                 });
             }
-            log.info("reconciler 已提交重投请求, orderId={}, voucherId={}, userId={}",
-                    orderId, voucherId, userId);
+            long nextCheckAt = deferAfterRepublish(ref, now);
+            log.info("reconciler 已提交重投请求, orderId={}, voucherId={}, userId={}, nextCheckAt={}",
+                    orderId, voucherId, userId, nextCheckAt);
             return ReconcileOutcome.REPUBLISH;
         } catch (Exception e) {
             log.warn("reconciler 重投失败, orderId={}", orderId, e);
@@ -220,6 +244,50 @@ public class OrderReconcilerService {
                 ref.voucherId, ref.orderId, ref.userId);
         voucherOrderTxService.releaseRedisReservation(ref.voucherId, ref.userId, ref.orderId, true);
         return ReconcileOutcome.RELEASE;
+    }
+
+    /**
+     * 重投后按次数退避：消息可能只是排在积压队列里，给消费者时间，而不是每轮再塞一份。
+     * 推后失败不影响本次重投，最坏只是下一轮多重投一次（消费端幂等）。
+     *
+     * @return 下次检查的时间戳（毫秒）；推后失败时返回 -1
+     */
+    private long deferAfterRepublish(PendingRef ref, long now) {
+        try {
+            String countKey = RedisConstants.SECKILL_REPUBLISH_COUNT_KEY + ref.orderId;
+            Long attempts = stringRedisTemplate.opsForValue().increment(countKey);
+            stringRedisTemplate.expire(countKey, RedisConstants.SECKILL_REPUBLISH_COUNT_TTL_SECONDS, TimeUnit.SECONDS);
+            long nextCheckAt = now + republishBackoffMs(attempts == null ? 1L : attempts);
+            return deferIndex(ref.member, nextCheckAt) ? nextCheckAt : -1L;
+        } catch (Exception e) {
+            log.warn("重投后推迟 pending 检查失败，下一轮可能重复重投, member={}", ref.member, e);
+            return -1L;
+        }
+    }
+
+    /** 第 n 次重投后的等待时间：initial * 2^(n-1)，封顶 max。 */
+    long republishBackoffMs(long attempts) {
+        long initialMs = republishBackoffInitialSeconds * 1000L;
+        long maxMs = Math.max(initialMs, republishBackoffMaxSeconds * 1000L);
+        int shift = (int) Math.min(Math.max(attempts - 1, 0L), 30L);
+        long delay = initialMs << shift;
+        return delay <= 0 || delay > maxMs ? maxMs : delay;
+    }
+
+    /** 让 member 在 nextCheckAt 时刻才重新满足"score + 阈值 <= now"。 */
+    private boolean deferIndex(String member, long nextCheckAt) {
+        long score = nextCheckAt - ageThresholdSeconds * 1000L;
+        try {
+            stringRedisTemplate.execute(
+                    DEFER_INDEX_SCRIPT,
+                    Collections.singletonList(RedisConstants.SECKILL_PENDING_INDEX_KEY),
+                    String.valueOf(score),
+                    member);
+            return true;
+        } catch (Exception e) {
+            log.warn("推迟 pending 检查失败, member={}", member, e);
+            return false;
+        }
     }
 
     private boolean hasOtherActiveOrder(Long userId, Long voucherId, Long orderId) {

@@ -15,18 +15,24 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.ZSetOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -61,6 +67,9 @@ class OrderReconcilerServiceTest {
     @Mock
     private HashOperations<String, Object, Object> hashOps;
 
+    @Mock
+    private ValueOperations<String, String> valueOps;
+
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(reconciler, "orderCreatedTopic", "order.created");
@@ -69,6 +78,41 @@ class OrderReconcilerServiceTest {
         ReflectionTestUtils.setField(reconciler, "releaseRetryBatchSize", 100);
         lenient().when(stringRedisTemplate.opsForZSet()).thenReturn(zSetOps);
         lenient().when(stringRedisTemplate.opsForHash()).thenReturn(hashOps);
+        lenient().when(stringRedisTemplate.opsForValue()).thenReturn(valueOps);
+    }
+
+    /** 捕获推迟 index 的 Lua 调用参数：[score, member]。 */
+    @SuppressWarnings("unchecked")
+    private List<String> captureDeferArgs() {
+        ArgumentCaptor<String> score = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> member = ArgumentCaptor.forClass(String.class);
+        verify(stringRedisTemplate).execute(
+                any(RedisScript.class), eq(List.of("seckill:pending:index")), score.capture(), member.capture());
+        return List.of(score.getValue(), member.getValue());
+    }
+
+    @SuppressWarnings("unchecked")
+    private void verifyNoDefer() {
+        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), anyList(), any(), any());
+    }
+
+    private void stubRepublishable(long orderId, String member) throws Exception {
+        stubCandidates(member);
+        when(voucherOrderMapper.selectById(orderId)).thenReturn(null);
+        when(orderFailedMapper.selectById(orderId)).thenReturn(null);
+        when(stringRedisTemplate.hasKey("seckill:dlt:fence:" + orderId)).thenReturn(false);
+        Map<Object, Object> pending = new HashMap<>();
+        pending.put("userId", "9");
+        pending.put("requestId", "req-" + orderId);
+        when(hashOps.entries("seckill:pending:1:" + orderId)).thenReturn(pending);
+        when(objectMapper.writeValueAsString(any())).thenReturn("{\"orderId\":" + orderId + "}");
+    }
+
+    /** 断言 score 让 member 在 [before, after] + delayMs 这段时间后才重新可见（score + 90s 阈值 = 下次检查时间）。 */
+    private static void assertNextCheckAt(String score, long before, long after, long delayMs) {
+        long nextCheckAt = Long.parseLong(score) + 90_000L;
+        assertTrue(nextCheckAt >= before + delayMs && nextCheckAt <= after + delayMs,
+                "nextCheckAt=" + nextCheckAt + " not in [" + (before + delayMs) + ", " + (after + delayMs) + "]");
     }
 
     private void stubCandidates(String... members) {
@@ -215,6 +259,87 @@ class OrderReconcilerServiceTest {
         // 不重投，也不清 index (因为可能只是数据残缺,reconciler 下一轮可再试)
         verifyNoInteractions(kafkaTemplate, voucherOrderTxService);
         verify(zSetOps, never()).remove(any(), eq("1:5006"));
+    }
+
+    // ---------- 重投退避 / fence 推后 ----------
+
+    @Test
+    void reconcile_firstRepublish_defersIndexByInitialBackoff() throws Exception {
+        stubRepublishable(5201L, "1:5201:9");
+        when(valueOps.increment("seckill:republish:5201")).thenReturn(1L);
+
+        long before = System.currentTimeMillis();
+        reconciler.reconcile();
+        long after = System.currentTimeMillis();
+
+        verify(kafkaTemplate).send(eq("order.created"), eq("9"), eq("{\"orderId\":5201}"));
+        verify(stringRedisTemplate).expire("seckill:republish:5201", 24 * 3600L, TimeUnit.SECONDS);
+        List<String> args = captureDeferArgs();
+        assertEquals("1:5201:9", args.get(1));
+        assertNextCheckAt(args.get(0), before, after, 60_000L);
+        // 推后而不是删除：消费者落库后 afterCommit 才清 index
+        verify(zSetOps, never()).remove(any(), eq("1:5201:9"));
+    }
+
+    @Test
+    void reconcile_thirdRepublish_backsOffExponentially() throws Exception {
+        stubRepublishable(5202L, "1:5202:9");
+        when(valueOps.increment("seckill:republish:5202")).thenReturn(3L);
+
+        long before = System.currentTimeMillis();
+        reconciler.reconcile();
+        long after = System.currentTimeMillis();
+
+        assertNextCheckAt(captureDeferArgs().get(0), before, after, 240_000L);
+    }
+
+    @Test
+    void reconcile_republishCounterFails_stillRepublishes() throws Exception {
+        stubRepublishable(5203L, "1:5203:9");
+        when(valueOps.increment("seckill:republish:5203")).thenThrow(new RuntimeException("redis down"));
+
+        reconciler.reconcile();
+
+        verify(kafkaTemplate).send(eq("order.created"), eq("9"), eq("{\"orderId\":5203}"));
+        verifyNoDefer();
+    }
+
+    @Test
+    void reconcile_serializationFails_doesNotDefer() throws Exception {
+        stubRepublishable(5204L, "1:5204:9");
+        when(objectMapper.writeValueAsString(any())).thenThrow(new RuntimeException("boom"));
+
+        reconciler.reconcile();
+
+        verifyNoInteractions(kafkaTemplate, valueOps);
+        verifyNoDefer();
+    }
+
+    @Test
+    void reconcile_fenced_defersIndexWithoutCountingRepublish() {
+        stubCandidates("1:5205:9");
+        when(voucherOrderMapper.selectById(5205L)).thenReturn(null);
+        when(orderFailedMapper.selectById(5205L)).thenReturn(null);
+        when(stringRedisTemplate.hasKey("seckill:dlt:fence:5205")).thenReturn(true);
+
+        long before = System.currentTimeMillis();
+        reconciler.reconcile();
+        long after = System.currentTimeMillis();
+
+        List<String> args = captureDeferArgs();
+        assertEquals("1:5205:9", args.get(1));
+        assertNextCheckAt(args.get(0), before, after, 60_000L);
+        verifyNoInteractions(kafkaTemplate, valueOps);
+    }
+
+    @Test
+    void republishBackoff_doublesAndCaps() {
+        assertEquals(60_000L, reconciler.republishBackoffMs(0));
+        assertEquals(60_000L, reconciler.republishBackoffMs(1));
+        assertEquals(120_000L, reconciler.republishBackoffMs(2));
+        assertEquals(480_000L, reconciler.republishBackoffMs(4));
+        assertEquals(600_000L, reconciler.republishBackoffMs(5));
+        assertEquals(600_000L, reconciler.republishBackoffMs(Long.MAX_VALUE));
     }
 
     // ---------- 非法 member ----------

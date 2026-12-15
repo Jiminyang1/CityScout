@@ -35,6 +35,7 @@ Spring Boot + Redis + Kafka + MySQL 秒杀系统，带 React + Vite + TypeScript
                                                               ├─→ DLT fence 在 → 跳过
                                                               └─→ 都没有 → 重投 Kafka
                                                                  (pending 丢了用 member 里的 userId)
+                                                                 重投/fence 后推迟 score，按次数指数退避
                                               OrderReconcilerService (60s/轮)
 ```
 
@@ -53,7 +54,7 @@ Spring Boot + Redis + Kafka + MySQL 秒杀系统，带 React + Vite + TypeScript
 - **Producer** — `kafkaTemplate.send()` fire-and-forget（不调 `.get()`），失败不补偿，依赖 reconciler
 - **Consumer** — 幂等落库（INSERT + stock 扣减）。业务失败 → 首次 + 3 次重试 → DLT；DB/Redis 暂时不可用（`TransientFailures` 判定）→ 指数退避 1s→30s、默认不设上限，等依赖恢复，不进 DLT
 - **DLT Consumer** `OrderDltConsumer` — 落 `tb_order_failed` + 调用 release Lua 释放 Redis 名额
-- **Reconciler** `OrderReconcilerService` — 60s 定时扫描 pending index，四分支自愈（清理 / 释放 / fence 跳过 / 重投）；pending Hash 丢失时用 index member 里的 userId 重投或强制释放（释放前确认该用户没有别的有效订单），并重试 cancel release outbox
+- **Reconciler** `OrderReconcilerService` — 60s 定时扫描 pending index，四分支自愈（清理 / 释放 / fence 跳过 / 重投）；重投后用 `ZADD XX` 把 score 推后（60s 起翻倍、封顶 600s，`app.reconciler.republish-backoff-*`），fence 分支推后 60s，防止消费积压时每轮重复重投、也防止卡住的 member 占住队头；pending Hash 丢失时用 index member 里的 userId 重投或强制释放（释放前确认该用户没有别的有效订单），并重试 cancel release outbox
 - **Redis 准入数据自愈** `SeckillRedisInitializer` — 启动时由 `SeckillStockBootstrap` 调用；运行期 Lua 返回 3 时下单接口在 `lock:seckill:init:{voucherId}`（10s）下从 DB 补齐 order 集合 → meta → SETNX stock，再重试一次 Lua；券不存在时锁不释放，兼做 10s 负缓存
 - **取消** `cancelUnpaidOrder` — DB 事务内改状态 + 回补 stock + 写 `tb_order_release_retry`，Redis 释放放在 `afterCommit`，失败后定时重试
 - **OrderTimeoutService** — 定时查询 15 分钟未支付订单，并通过 Spring 代理逐单调用事务取消流程，每单独立事务
@@ -78,7 +79,8 @@ Spring Boot + Redis + Kafka + MySQL 秒杀系统，带 React + Vite + TypeScript
 | `seckill:meta:{voucherId}` | Hash | 秒杀 begin/end 时间窗缓存，Lua 热路径读取 |
 | `seckill:order:{voucherId}` | Set | 已下单 userId 集合（一人一单） |
 | `seckill:pending:{voucherId}:{orderId}` | Hash | Lua 写入的待落库凭证（userId, requestId, createTs），TTL 24h |
-| `seckill:pending:index` | ZSET | pending 全局索引，score=createTs，member=`{voucherId}:{orderId}:{userId}`（兼容旧格式 `{voucherId}:{orderId}`） |
+| `seckill:pending:index` | ZSET | pending 全局索引，score 初始为 createTs、重投/fence 后被推后（score + 阈值 = 下次检查时间），member=`{voucherId}:{orderId}:{userId}`（兼容旧格式 `{voucherId}:{orderId}`） |
+| `seckill:republish:{orderId}` | String | reconciler 对该订单的重投次数，用于指数退避，TTL 24h |
 | `lock:seckill:init:{voucherId}` | String | Redis 准入数据懒加载锁，TTL 10s；券不存在时保留到过期作负缓存 |
 | `seckill:dlt:fence:{orderId}` | String | DLT 处理窗口标记，防止 reconciler 误重投失败订单，TTL 30 分钟 |
 | `seckill:released:{orderId}` | String | 订单释放幂等标记，TTL 7 天 |
@@ -87,7 +89,7 @@ Spring Boot + Redis + Kafka + MySQL 秒杀系统，带 React + Vite + TypeScript
 
 ## MySQL 表
 
-- `tb_shop` — 演示商铺，`tb_voucher.shop_id` 引用；脚本在 `sql/20261015_add_tb_shop.sql`
+- `tb_shop` — 演示商铺，`tb_voucher.shop_id` 引用；脚本在 `sql/20260516_add_tb_shop_demo.sql`
 - `tb_seckill_voucher` — 秒杀库存，consumer 事务内扣减
 - `tb_voucher_order` — 订单生命周期，PK=orderId，唯一索引 `uk_user_voucher_active`（基于 `active_order_key` 生成列防一人多单）
 - `tb_order_failed` — DLT 处理后的终态失败订单，`queryOrder` 回退查询
@@ -111,7 +113,7 @@ JVM 默认时区在 `HmDianPingApplication.main()` 强制设为 UTC，与 MySQL 
   `OrderDltProcessingServiceTest`、`OrderReconcilerServiceTest`、`OrderTimeoutServiceTest`、
   `ShopServiceImplTest`、`UserServiceImplTest`、`VoucherOrderTxServiceTest`、
   `UploadControllerTest`、`KafkaConsumerConfigTest`、`RefreshTokenInterceptorTest`、
-  `TransientFailuresTest`、`SeckillRedisInitializerTest`、`VoucherOrderServiceImplTest`；共 134 个，2 个跳过）
+  `TransientFailuresTest`、`SeckillRedisInitializerTest`、`VoucherOrderServiceImplTest`；共 140 个，2 个跳过）
 - `HmDianPingApplicationTests` 中的两个手动集成辅助方法需要本地 MySQL 和 Redis，默认跳过
 - 前端：`cd frontend && npm run lint && npm run build`
 - Docker/gateway：`docker compose config`，`docker compose up -d --build mysql redis kafka backend gateway`
