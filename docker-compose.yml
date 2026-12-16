@@ -57,6 +57,9 @@ services:
       - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
       - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
       - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
+      # apache/kafka 镜像默认把数据写在 /tmp/kraft-combined-logs（容器可写层），
+      # 不设这一项的话下面挂载的 kafka-data 卷是空的，容器重建后消息全丢
+      - KAFKA_LOG_DIRS=/var/lib/kafka/data
     volumes:
       - kafka-data:/var/lib/kafka/data
     networks:
