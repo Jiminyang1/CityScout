@@ -20,6 +20,9 @@
 # 压测期间 backend 以 INFO 日志级别重建（默认配置是 com.hmdp=debug，会打印每条 SQL），
 # 并把 reconciler 阈值调到 1 小时，避免它在积压时补投重复消息干扰测量；结束后恢复默认配置。
 # 会清空 VOUCHER_ID 的订单数据。结果写到 scripts/bench/results/。
+#
+# BENCH_CLUSTER=1：压 docker-compose.cluster.yml 的集群（请求打负载均衡 :8090，不重建后端，
+# 后端配置由集群 compose 决定，见 scripts/cluster_test.sh bench）。只支持 admit / reject。
 set -euo pipefail
 
 MODE="${1:?mode: admit|reject|drain}"
@@ -29,19 +32,38 @@ RUNS="${4:-1}"
 WHERE="${5:-host}"
 WARMUP="${WARMUP:-5}"
 VOUCHER_ID="${VOUCHER_ID:-1}"
-MYSQL_CTR="${MYSQL_CTR:-hm-dianping-mysql}"
-REDIS_CTR="${REDIS_CTR:-hm-dianping-redis}"
+CLUSTER="${BENCH_CLUSTER:-0}"
+if [ "$CLUSTER" = 1 ]; then
+    MYSQL_CTR="${MYSQL_CTR:-cs-cluster-mysql}"
+    REDIS_CTR="${REDIS_CTR:-cs-cluster-redis}"
+    KAFKA_CTR="${KAFKA_CTR:-cs-cluster-kafka-1}"
+    BENCH_URL="${BENCH_URL:-http://localhost:8090/api}"
+    NET_URL="http://lb:8090/api"
+    CPU_CONTAINERS=$(docker ps --format '{{.Names}}' | grep '^cs-cluster-' | grep -v -- '-lb$' | sort | tr '\n' ' ')
+else
+    MYSQL_CTR="${MYSQL_CTR:-hm-dianping-mysql}"
+    REDIS_CTR="${REDIS_CTR:-hm-dianping-redis}"
+    KAFKA_CTR="${KAFKA_CTR:-hm-dianping-kafka}"
+    BENCH_URL="${BENCH_URL:-http://localhost:8081/api}"
+    NET_URL="http://backend:8081/api"
+    CPU_CONTAINERS="hm-dianping-backend hm-dianping-mysql hm-dianping-redis hm-dianping-kafka"
+fi
+export REDIS_CTR   # make_tokens.sh 从环境变量读
 MYSQL_PWD="${MYSQL_PWD:-123456}"
 DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-600}"
 
 REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 RESULT_DIR="$REPO_DIR/scripts/bench/results"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-RESULT_FILE="$RESULT_DIR/$STAMP-$MODE-$WHERE.jsonl"
+RESULT_FILE="$RESULT_DIR/$STAMP-$MODE-$WHERE${BENCH_TAG:+-$BENCH_TAG}.jsonl"
 WORK="$(mktemp -d)"
 CLASSES="$WORK/classes"
 OVERRIDE="$WORK/bench.override.yml"
-NETWORK="$(basename "$REPO_DIR" | tr '[:upper:]' '[:lower:]')_hm-dianping-network"
+if [ "$CLUSTER" = 1 ]; then
+    NETWORK="cityscout-cluster_cluster"
+else
+    NETWORK="$(basename "$REPO_DIR" | tr '[:upper:]' '[:lower:]')_hm-dianping-network"
+fi
 
 log() { echo "[bench] $*" >&2; }
 die() { echo "[bench] FAIL: $*" >&2; exit 1; }
@@ -51,6 +73,11 @@ r() { docker exec "$REDIS_CTR" redis-cli "$@"; }
 BACKEND_OVERRIDDEN=0
 recreate_backend() {
     local consumer="${1:-true}"
+    if [ "$CLUSTER" = 1 ]; then
+        [ "$consumer" = true ] || die "集群模式不支持 drain（需要关掉消费者），用单机环境测"
+        wait_ready
+        return 0
+    fi
     cat > "$OVERRIDE" <<YAML
 services:
   backend:
@@ -67,7 +94,7 @@ YAML
 
 wait_ready() {
     for _ in $(seq 1 90); do
-        [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8081/api/shop-type/list)" = 200 ] && return 0
+        [ "$(curl -s -o /dev/null -w '%{http_code}' "$BENCH_URL/shop-type/list")" = 200 ] && return 0
         sleep 1
     done
     die "backend 90s 内未就绪"
@@ -90,8 +117,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Kafka 消费组积压。pending 清空不代表 Kafka 里没有消息了：reconciler 补投的重复消息可能还在路上，
+# 这时删掉订单行，重复消息到达后会把订单"复活"（主键不存在就插入成功）。删数据前必须等积压为 0。
+kafka_lag() {
+    docker exec "$KAFKA_CTR" /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+        --describe --group hmdp-order-group 2>/dev/null | awk 'NR > 1 && $6 ~ /^[0-9]+$/ {l += $6} END {print l + 0}'
+}
+
+wait_kafka_idle() {
+    for _ in $(seq 1 300); do
+        [ "$(kafka_lag)" = 0 ] && [ "$(r ZCARD seckill:pending:index)" = 0 ] && return 0
+        sleep 2
+    done
+    die "Kafka 积压 / pending 600s 内未清空: lag=$(kafka_lag) pending=$(r ZCARD seckill:pending:index)"
+}
+
 reset_voucher() {
     local stock="$1" now
+    wait_kafka_idle
     now=$(date -u +%s)
     m "UPDATE tb_seckill_voucher SET stock=$stock,
          begin_time=FROM_UNIXTIME($((now - 3600))), end_time=FROM_UNIXTIME($((now + 86400)))
@@ -106,6 +149,29 @@ reset_voucher() {
 }
 
 db_orders() { m "SELECT COUNT(*) FROM tb_voucher_order WHERE voucher_id=$VOUCHER_ID"; }
+
+# 等 pending 清空且 DB 订单数连续 5 次不变，返回耗时秒数（过载时客户端超时的请求可能已经下单成功，
+# 所以 DB 订单数可能多于客户端成功数，不能要求严格相等）
+wait_settled() {
+    local start now d last=-1 stable=0
+    start=$(date +%s)
+    while true; do
+        d=$(db_orders)
+        if [ "$(r ZCARD seckill:pending:index)" = 0 ] && [ "$d" = "$last" ]; then
+            stable=$((stable + 1))
+            if [ "$stable" -ge 5 ]; then
+                echo $(( $(date +%s) - start ))
+                return 0
+            fi
+        else
+            stable=0
+        fi
+        last=$d
+        now=$(date +%s)
+        [ $((now - start)) -lt "$DRAIN_TIMEOUT" ] || die "等待落库超时: DB=$d pending=$(r ZCARD seckill:pending:index)"
+        sleep 2
+    done
+}
 
 # 等 pending 清空且 DB 订单数达到 expected，返回耗时秒数
 wait_drained() {
@@ -125,9 +191,9 @@ wait_drained() {
 # 压测中途采一次各容器 CPU（docker stats 的 % 以单核为 100%）
 sample_cpu() {
     sleep "$1"
-    docker stats --no-stream --format '{{.Name}}={{.CPUPerc}}' \
-        hm-dianping-backend hm-dianping-mysql hm-dianping-redis hm-dianping-kafka 2>/dev/null \
-        | sed 's/hm-dianping-//' | tr '\n' ' '
+    # shellcheck disable=SC2086
+    docker stats --no-stream --format '{{.Name}}={{.CPUPerc}}' $CPU_CONTAINERS 2>/dev/null \
+        | sed -e 's/hm-dianping-//' -e 's/cs-cluster-//' | tr '\n' ' '
 }
 
 run_client() {
@@ -136,9 +202,9 @@ run_client() {
                 --token-start "$token_start" --token-count "$token_count" --label "$label")
     if [ "$WHERE" = net ]; then
         docker run --rm --network "$NETWORK" -v "$CLASSES:/bench:ro" --entrypoint java \
-            --cpus "${BENCH_CLIENT_CPUS:-4}" cityscout-backend:latest -cp /bench SeckillBench --url http://backend:8081/api "${args[@]}"
+            --cpus "${BENCH_CLIENT_CPUS:-4}" cityscout-backend:latest -cp /bench SeckillBench --url "$NET_URL" "${args[@]}"
     else
-        java -cp "$CLASSES" SeckillBench "${args[@]}"
+        java -cp "$CLASSES" SeckillBench --url "$BENCH_URL" "${args[@]}"
     fi
 }
 
@@ -166,9 +232,17 @@ write_env() {
     {
         echo "# $STAMP $MODE where=$WHERE duration=${DURATION}s warmup=${WARMUP}s runs=$RUNS"
         echo "# host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m), $(sysctl -n hw.ncpu 2>/dev/null) cores, $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GB"
-        echo "# docker VM: $(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes') ; backend cpus limit: $(docker inspect hm-dianping-backend --format '{{.HostConfig.NanoCpus}}' | awk '{print $1/1e9}')"
-        echo "# commit: $(git -C "$REPO_DIR" rev-parse --short HEAD)$(git -C "$REPO_DIR" diff --quiet || echo '+dirty')"
-        echo "# backend: logging com.hmdp=INFO, gateway bypassed (direct :8081), payment simulation off"
+        if [ "$CLUSTER" = 1 ]; then
+            local backends
+            backends=$(docker ps --format '{{.Names}}' | grep -c '^cs-cluster-backend-' || true)
+            echo "# docker VM: $(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes') ; cluster: $backends backend instance(s), cpus limit each: $(docker inspect cs-cluster-backend-1 --format '{{.HostConfig.NanoCpus}}' | awk '{print $1/1e9}'), 3 Kafka brokers RF=3 min.insync=2"
+            echo "# commit: $(git -C "$REPO_DIR" rev-parse --short HEAD)$(git -C "$REPO_DIR" diff --quiet || echo '+dirty')"
+            echo "# backend: logging com.hmdp=INFO, via nginx LB :8090 (no rate limit), payment simulation off, reconciler age threshold=$(docker inspect cs-cluster-backend-1 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep AGE_THRESHOLD | cut -d= -f2)s"
+        else
+            echo "# docker VM: $(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes') ; backend cpus limit: $(docker inspect hm-dianping-backend --format '{{.HostConfig.NanoCpus}}' | awk '{print $1/1e9}')"
+            echo "# commit: $(git -C "$REPO_DIR" rev-parse --short HEAD)$(git -C "$REPO_DIR" diff --quiet || echo '+dirty')"
+            echo "# backend: logging com.hmdp=INFO, gateway bypassed (direct :8081), payment simulation off"
+        fi
     } > "$RESULT_FILE.env"
 }
 
@@ -194,11 +268,15 @@ admit)
             all_success=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["total_success_incl_warmup"])' "$json")
             [ "$all_success" = "$n" ] || log "  注意: 只有 $all_success / $n 个请求下单成功"
             expected=$((expected + all_success))
-            drain_s=$(wait_drained "$expected")
+            drain_s=$(wait_settled)
+            db_total=$(db_orders)
+            [ "$db_total" -ge "$expected" ] || die "丢单: DB 订单 $db_total < 客户端成功累计 $expected"
+            lost_resp=$((db_total - expected))
+            expected=$db_total
             failed=$(m "SELECT COUNT(*) FROM tb_order_failed WHERE voucher_id=$VOUCHER_ID")
             [ "$failed" = 0 ] || die "出现 DLT 失败订单: $failed"
             record "$json" "$(cat "$WORK/cpu")" \
-                "{\"drain_after_run_s\": $drain_s, \"db_orders_total\": $expected, \"dlt_failed\": $failed}"
+                "{\"drain_after_run_s\": $drain_s, \"db_orders_total\": $db_total, \"lost_responses\": $lost_resp, \"dlt_failed\": $failed}"
             next_token=$((next_token + n))
         done
     done

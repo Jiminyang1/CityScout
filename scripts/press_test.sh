@@ -20,6 +20,7 @@ set -euo pipefail
 BACKEND="${BACKEND:-http://localhost:8081/api}"
 MYSQL_CTR="${MYSQL_CTR:-hm-dianping-mysql}"
 REDIS_CTR="${REDIS_CTR:-hm-dianping-redis}"
+KAFKA_CTR="${KAFKA_CTR:-hm-dianping-kafka}"
 MYSQL_PWD="${MYSQL_PWD:-123456}"
 VOUCHER_ID="${VOUCHER_ID:-1}"
 STOCK="${1:-100}"
@@ -46,6 +47,14 @@ mysql_exec() {
 }
 
 # ---------- Step 1: Reset state ----------
+# 删订单前先等 Kafka 消费组积压为 0：reconciler 补投的重复消息若还在路上，删掉订单行后它会把订单重新插回来
+for _ in $(seq 1 150); do
+    LAG=$(docker exec "$KAFKA_CTR" /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+        --describe --group hmdp-order-group 2>/dev/null | awk 'NR > 1 && $6 ~ /^[0-9]+$/ {l += $6} END {print l + 0}')
+    [ "$LAG" = 0 ] && break
+    sleep 2
+done
+[ "$LAG" = 0 ] || { fail "Kafka 消费积压 300s 内未清空 (lag=$LAG)"; exit 1; }
 log "Reset state: stock=$STOCK, voucher=$VOUCHER_ID"
 docker exec "$REDIS_CTR" redis-cli SET "seckill:stock:$VOUCHER_ID" "$STOCK" > /dev/null
 docker exec "$REDIS_CTR" redis-cli DEL "seckill:order:$VOUCHER_ID" "seckill:pending:index" > /dev/null

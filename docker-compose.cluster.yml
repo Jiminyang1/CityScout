@@ -1,0 +1,188 @@
+# 本机多实例集群：3 个后端 + 3 个 Kafka broker（副本数 3，min.insync.replicas=2）+ nginx 负载均衡。
+# MySQL、Redis 仍是单节点。和默认的 docker-compose.yml 完全隔离（独立 project、容器名、数据卷），
+# 但宿主机端口/内存有限，启动前先停掉默认环境：
+#
+#   docker compose stop
+#   docker compose -f docker-compose.cluster.yml up -d --build
+#   ...
+#   docker compose -f docker-compose.cluster.yml down        # 加 -v 连数据一起删
+#
+# 入口：负载均衡 http://localhost:8090/api（无限流，供压测/故障测试用），backend-1 直连 http://localhost:8091/api。
+# 下面这些用 ${VAR:-默认值} 写的配置可以在 up 时用环境变量覆盖，scripts/cluster_test.sh 靠它切换场景。
+
+name: cityscout-cluster
+
+x-kafka-env: &kafka-env
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  # 三个节点必须用同一个 cluster id 格式化存储
+  CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+  # 内部 topic 也要 3 副本：__consumer_offsets 只有 1 副本的话，挂一个 broker 消费组就卡住
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_NUM_PARTITIONS: 8
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+  KAFKA_HEAP_OPTS: -Xms384m -Xmx384m
+  # apache/kafka 镜像默认把数据写在 /tmp/kraft-combined-logs（容器可写层），必须指向挂载的数据卷
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+x-kafka-health: &kafka-health
+  test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+  interval: 10s
+  timeout: 10s
+  retries: 15
+
+x-backend: &backend
+  image: cityscout-backend:latest
+  cpus: ${BACKEND_CPUS:-2}
+  restart: "no"
+  depends_on:
+    mysql:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    kafka-1:
+      condition: service_healthy
+    kafka-2:
+      condition: service_healthy
+    kafka-3:
+      condition: service_healthy
+  networks: [cluster]
+
+x-backend-env: &backend-env
+  SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/hmdp?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=utf8
+  SPRING_DATASOURCE_USERNAME: root
+  SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-123456}
+  SPRING_DATA_REDIS_HOST: redis
+  SPRING_DATA_REDIS_PORT: "6379"
+  SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+  APP_KAFKA_TOPIC_REPLICAS: "3"
+  APP_KAFKA_TOPIC_MIN_INSYNC_REPLICAS: "2"
+  # 8 个分区分给 3 个实例：每个实例 3 个消费线程（3+3+2）
+  APP_KAFKA_CONSUMER_CONCURRENCY: "3"
+  APP_KAFKA_CONSUMER_AUTO_STARTUP: ${CONSUMER_AUTO_STARTUP:-true}
+  APP_RECONCILER_FIXED_DELAY_MS: ${RECONCILER_FIXED_DELAY_MS:-60000}
+  APP_RECONCILER_AGE_THRESHOLD_SECONDS: ${RECONCILER_AGE_SECONDS:-90}
+  APP_RECONCILER_REPUBLISH_BACKOFF_INITIAL_SECONDS: ${REPUBLISH_BACKOFF_INITIAL_SECONDS:-60}
+  APP_RECONCILER_REPUBLISH_BACKOFF_MAX_SECONDS: ${REPUBLISH_BACKOFF_MAX_SECONDS:-600}
+  PAYMENT_SIMULATION_ENABLED: "false"
+  LOGGING_LEVEL_COM_HMDP: INFO
+  # 不设上限的话 JVM 默认吃掉 Docker VM 内存的 1/4，3 个实例 + 3 个 broker 会把 VM 撑爆
+  JAVA_TOOL_OPTIONS: ${BACKEND_JAVA_OPTS:--Xms512m -Xmx512m}
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: cs-cluster-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-123456}
+      MYSQL_DATABASE: hmdp
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    networks: [cluster]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:6.2-alpine
+    container_name: cs-cluster-redis
+    command: redis-server --appendonly yes --appendfsync everysec
+    volumes:
+      - redis-data:/data
+    networks: [cluster]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka-1:
+    image: apache/kafka:3.9.0
+    container_name: cs-cluster-kafka-1
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092
+    volumes: [kafka1-data:/var/lib/kafka/data]
+    networks: [cluster]
+    healthcheck: *kafka-health
+
+  kafka-2:
+    image: apache/kafka:3.9.0
+    container_name: cs-cluster-kafka-2
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9092
+    volumes: [kafka2-data:/var/lib/kafka/data]
+    networks: [cluster]
+    healthcheck: *kafka-health
+
+  kafka-3:
+    image: apache/kafka:3.9.0
+    container_name: cs-cluster-kafka-3
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:9092
+    volumes: [kafka3-data:/var/lib/kafka/data]
+    networks: [cluster]
+    healthcheck: *kafka-health
+
+  backend-1:
+    <<: *backend
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cs-cluster-backend-1
+    environment:
+      <<: *backend-env
+      APP_INSTANCE_ID: backend-1
+    ports:
+      - "8091:8081"
+
+  backend-2:
+    <<: *backend
+    container_name: cs-cluster-backend-2
+    environment:
+      <<: *backend-env
+      APP_INSTANCE_ID: backend-2
+
+  backend-3:
+    <<: *backend
+    container_name: cs-cluster-backend-3
+    environment:
+      <<: *backend-env
+      APP_INSTANCE_ID: backend-3
+
+  lb:
+    image: nginx:1.27-alpine
+    container_name: cs-cluster-lb
+    depends_on: [backend-1]
+    ports:
+      - "8090:8090"
+    volumes:
+      - ./gateway/nginx.cluster.conf:/etc/nginx/nginx.conf:ro
+    networks: [cluster]
+
+networks:
+  cluster:
+    driver: bridge
+
+volumes:
+  mysql-data:
+  redis-data:
+  kafka1-data:
+  kafka2-data:
+  kafka3-data:
