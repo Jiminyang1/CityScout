@@ -1,6 +1,7 @@
 package com.hmdp.service.impl;
 
 import com.hmdp.entity.VoucherOrder;
+import com.hmdp.utils.ScheduledTaskLock;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -23,8 +24,19 @@ public class OrderTimeoutService {
     @Value("${app.order.timeout-scan-limit:100}")
     private int timeoutScanLimit;
 
+    @Value("${app.order.timeout-scan-fixed-delay-ms:30000}")
+    private long fixedDelayMs = 30000L;
+
+    @Resource
+    private ScheduledTaskLock scheduledTaskLock;
+
     @Scheduled(fixedDelayString = "${app.order.timeout-scan-fixed-delay-ms:30000}")
     public void cancelExpiredUnpaidOrders() {
+        // 多实例时只让一个实例扫描；即使并发执行，cancelUnpaidOrder 的 status=1 条件更新也只会成功一次
+        scheduledTaskLock.runExclusively("order-timeout", fixedDelayMs, this::cancelExpiredUnpaidOrdersOnce);
+    }
+
+    void cancelExpiredUnpaidOrdersOnce() {
         LocalDateTime expireBefore = LocalDateTime.now().minusMinutes(unpaidTimeoutMinutes);
         List<VoucherOrder> orders = voucherOrderTxService.listExpiredUnpaidOrders(expireBefore, timeoutScanLimit);
         int expired = 0;

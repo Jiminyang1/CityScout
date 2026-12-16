@@ -1,6 +1,7 @@
 package com.hmdp.service.impl;
 
 import com.hmdp.entity.VoucherOrder;
+import com.hmdp.utils.ScheduledTaskLock;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -14,11 +15,18 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
 class OrderTimeoutServiceTest {
+
+    /** 单实例测试里锁总是拿得到：直接执行任务。 */
+    @Mock
+    private ScheduledTaskLock scheduledTaskLock;
+
 
     @Mock
     private VoucherOrderTxService voucherOrderTxService;
@@ -28,6 +36,11 @@ class OrderTimeoutServiceTest {
 
     @BeforeEach
     void setUp() {
+        lenient().when(scheduledTaskLock.runExclusively(anyString(), anyLong(), any(Runnable.class)))
+                .thenAnswer(inv -> {
+                    inv.getArgument(2, Runnable.class).run();
+                    return true;
+                });
         ReflectionTestUtils.setField(orderTimeoutService, "unpaidTimeoutMinutes", 15L);
         ReflectionTestUtils.setField(orderTimeoutService, "timeoutScanLimit", 100);
     }

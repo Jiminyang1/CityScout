@@ -6,6 +6,7 @@ import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.OrderFailedMapper;
 import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.mq.OrderCreatedEvent;
+import com.hmdp.utils.ScheduledTaskLock;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -32,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -39,6 +41,11 @@ import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
 class OrderReconcilerServiceTest {
+
+    /** 单实例测试里锁总是拿得到：直接执行任务。 */
+    @Mock
+    private ScheduledTaskLock scheduledTaskLock;
+
 
     @InjectMocks
     private OrderReconcilerService reconciler;
@@ -72,6 +79,11 @@ class OrderReconcilerServiceTest {
 
     @BeforeEach
     void setUp() {
+        lenient().when(scheduledTaskLock.runExclusively(anyString(), anyLong(), any(Runnable.class)))
+                .thenAnswer(inv -> {
+                    inv.getArgument(2, Runnable.class).run();
+                    return true;
+                });
         ReflectionTestUtils.setField(reconciler, "orderCreatedTopic", "order.created");
         ReflectionTestUtils.setField(reconciler, "ageThresholdSeconds", 90L);
         ReflectionTestUtils.setField(reconciler, "batchSize", 200);

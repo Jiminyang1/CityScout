@@ -33,6 +33,8 @@ public class RedisConstants {
     /** reconciler 对同一订单的重投次数，用于指数退避；TTL 与 pending Hash 一致。 */
     public static final String SECKILL_REPUBLISH_COUNT_KEY = "seckill:republish:";
     public static final Long SECKILL_REPUBLISH_COUNT_TTL_SECONDS = 24 * 3600L;
+    /** 多实例下 @Scheduled 任务的互斥锁，见 ScheduledTaskLock。 */
+    public static final String SCHEDULE_LOCK_KEY = "lock:schedule:";
     /** Lua 返回"未初始化"时按券懒加载 Redis 准入数据的锁；拿不到锁或券不存在时也起到 10 秒节流作用。 */
     public static final String SECKILL_INIT_LOCK_KEY = "lock:seckill:init:";
     public static final Long SECKILL_INIT_LOCK_TTL_SECONDS = 10L;

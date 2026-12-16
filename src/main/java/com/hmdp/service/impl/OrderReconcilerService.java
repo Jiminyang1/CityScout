@@ -7,6 +7,7 @@ import com.hmdp.mapper.OrderFailedMapper;
 import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.mq.OrderCreatedEvent;
 import com.hmdp.utils.RedisConstants;
+import com.hmdp.utils.ScheduledTaskLock;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -57,6 +58,15 @@ public class OrderReconcilerService {
     @Resource
     private ObjectMapper objectMapper;
 
+    @Resource
+    private ScheduledTaskLock scheduledTaskLock;
+
+    @Value("${app.reconciler.fixed-delay-ms:60000}")
+    private long fixedDelayMs = 60000L;
+
+    @Value("${app.reconciler.release-retry-fixed-delay-ms:60000}")
+    private long releaseRetryFixedDelayMs = 60000L;
+
     @Value("${app.kafka.topic.order-created:order.created}")
     private String orderCreatedTopic;
 
@@ -81,8 +91,13 @@ public class OrderReconcilerService {
             "return redis.call('zadd', KEYS[1], 'XX', ARGV[1], ARGV[2])",
             Long.class);
 
+    /** 多实例部署时每一轮只有一个实例执行，否则各实例会重复重投、重投计数也会被加 N 倍。 */
     @Scheduled(fixedDelayString = "${app.reconciler.fixed-delay-ms:60000}")
     public void reconcile() {
+        scheduledTaskLock.runExclusively("reconciler", fixedDelayMs, this::reconcileOnce);
+    }
+
+    void reconcileOnce() {
         long now = System.currentTimeMillis();
         long ceiling = now - ageThresholdSeconds * 1000L;
 
@@ -127,6 +142,10 @@ public class OrderReconcilerService {
 
     @Scheduled(fixedDelayString = "${app.reconciler.release-retry-fixed-delay-ms:60000}")
     public void retryRedisReleases() {
+        scheduledTaskLock.runExclusively("release-retry", releaseRetryFixedDelayMs, this::retryRedisReleasesOnce);
+    }
+
+    void retryRedisReleasesOnce() {
         int released = voucherOrderTxService.retryPendingRedisReleases(releaseRetryBatchSize);
         if (released > 0) {
             log.info("Redis 名额释放重试完成, released={}", released);

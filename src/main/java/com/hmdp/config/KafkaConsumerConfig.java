@@ -42,6 +42,18 @@ public class KafkaConsumerConfig {
     @Value("${app.kafka.topic.partitions:8}")
     private int partitions;
 
+    /** 单 broker 的默认部署为 1；集群部署（docker-compose.cluster.yml）设为 3。只影响新建的 topic。 */
+    @Value("${app.kafka.topic.replicas:1}")
+    private int replicas = 1;
+
+    /** 配合 producer acks=all：副本数 > 1 时设为 2，才真正要求至少两个副本写入成功。 */
+    @Value("${app.kafka.topic.min-insync-replicas:1}")
+    private int minInsyncReplicas = 1;
+
+    /** 每个实例的消费线程数。多实例时总线程数超过分区数的部分会空闲，可以按 分区数/实例数 调小。 */
+    @Value("${app.kafka.consumer.concurrency:${app.kafka.topic.partitions:8}}")
+    private int consumerConcurrency = 8;
+
     /** 业务失败：首次 + 3 次重试（间隔 500ms）后进 DLT。 */
     @Value("${app.kafka.consumer.business-retry.interval-ms:500}")
     private long businessRetryIntervalMs = 500L;
@@ -67,7 +79,8 @@ public class KafkaConsumerConfig {
     public NewTopic orderCreatedTopic() {
         return TopicBuilder.name(orderCreatedTopic)
                 .partitions(partitions)
-                .replicas(1)
+                .replicas(replicas)
+                .config("min.insync.replicas", String.valueOf(minInsyncReplicas))
                 .build();
     }
 
@@ -75,7 +88,8 @@ public class KafkaConsumerConfig {
     public NewTopic orderCreatedDltTopic() {
         return TopicBuilder.name(orderCreatedDltTopic)
                 .partitions(partitions)
-                .replicas(1)
+                .replicas(replicas)
+                .config("min.insync.replicas", String.valueOf(minInsyncReplicas))
                 .build();
     }
 
@@ -88,7 +102,7 @@ public class KafkaConsumerConfig {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
-        factory.setConcurrency(partitions);
+        factory.setConcurrency(consumerConcurrency);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
 
         // 业务失败：首次 + 3 次重试后将原消息写入 <topic>.DLT，保留原 partition
@@ -174,7 +188,7 @@ public class KafkaConsumerConfig {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
-        factory.setConcurrency(partitions);
+        factory.setConcurrency(consumerConcurrency);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
 
         // DLT 消费失败不能再进入 <topic>.DLT.DLT。这里持续重试，保留 offset，直到 DB/Redis 恢复。
